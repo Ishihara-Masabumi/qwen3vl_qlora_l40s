@@ -1,0 +1,1 @@
+{"messages":[{"role":"user","content":[{"type":"text","text":"What text should you output?"}]},{"role":"assistant","content":[{"type":"text","text":"I should output the target answer for supervised fine-tuning."}]}]}
