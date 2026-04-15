@@ -2,7 +2,7 @@
 set -euo pipefail
 
 python train_qlora.py \
-  --model-id Qwen/Qwen3-VL-30B-A3B-Instruct \
+  --model-id Qwen/Qwen3-VL-8B-Instruct \
   --train-file data/example_train.jsonl \
   --output-dir outputs/qwen3vl_qlora_l40s \
   --num-train-epochs 1 \

@@ -6,14 +6,15 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-from datasets import Dataset
-from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
-from PIL import Image
-from qwen_vl_utils import process_vision_info
+from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
+from PIL import Image, PngImagePlugin
+
+PngImagePlugin.MAX_TEXT_CHUNK = 256 * 1024 * 1024
+from torch.utils.data import Dataset
 from transformers import (
     AutoProcessor,
     BitsAndBytesConfig,
-    Qwen3VLMoeForConditionalGeneration,
+    Qwen3VLForConditionalGeneration,
     Trainer,
     TrainingArguments,
 )
@@ -21,7 +22,8 @@ from transformers import (
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="QLoRA fine-tuning for Qwen3-VL on a single L40S 46GB.")
-    parser.add_argument("--model-id", default="Qwen/Qwen3-VL-30B-A3B-Instruct")
+    parser.add_argument("--model-id", default="Qwen/Qwen3-VL-8B-Instruct")
+    parser.add_argument("--adapter-path", default=None)
     parser.add_argument("--train-file", required=True)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--num-train-epochs", type=float, default=1.0)
@@ -41,7 +43,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--report-to", default="none")
+    parser.add_argument("--resume-from-checkpoint", default=None)
     return parser.parse_args()
+
+
+def is_fp8_model(model_id: str) -> bool:
+    return model_id.endswith("-FP8")
 
 
 def read_jsonl(path: str) -> list[dict[str, Any]]:
@@ -93,35 +100,51 @@ def build_model_and_processor(args: argparse.Namespace):
     if processor.tokenizer.pad_token is None:
         processor.tokenizer.pad_token = processor.tokenizer.eos_token
 
-    quant_config = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_quant_type="nf4",
-        bnb_4bit_use_double_quant=True,
-        bnb_4bit_compute_dtype=torch.bfloat16,
-    )
-
     attn_implementation = choose_attention_implementation()
-    model = Qwen3VLMoeForConditionalGeneration.from_pretrained(
-        args.model_id,
-        torch_dtype=torch.bfloat16,
-        quantization_config=quant_config,
-        attn_implementation=attn_implementation,
-        device_map={"": 0},
-    )
+    if is_fp8_model(args.model_id):
+        model = Qwen3VLForConditionalGeneration.from_pretrained(
+            args.model_id,
+            dtype="auto",
+            attn_implementation=attn_implementation,
+            device_map="auto",
+            offload_folder=os.path.join(args.output_dir, "offload"),
+            max_memory={0: "43GiB", "cpu": "48GiB"},
+        )
+    else:
+        quant_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=torch.bfloat16,
+            llm_int8_enable_fp32_cpu_offload=True,
+        )
+        model = Qwen3VLForConditionalGeneration.from_pretrained(
+            args.model_id,
+            torch_dtype=torch.bfloat16,
+            quantization_config=quant_config,
+            attn_implementation=attn_implementation,
+            device_map="auto",
+            offload_folder=os.path.join(args.output_dir, "offload"),
+            max_memory={0: "43GiB", "cpu": "48GiB"},
+        )
 
     model.config.use_cache = False
-    model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
+    if not is_fp8_model(args.model_id):
+        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
-    lora_config = LoraConfig(
-        r=args.lora_r,
-        lora_alpha=args.lora_alpha,
-        lora_dropout=args.lora_dropout,
-        bias="none",
-        task_type="CAUSAL_LM",
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
-    )
-    model = get_peft_model(model, lora_config)
+    if args.adapter_path:
+        model = PeftModel.from_pretrained(model, args.adapter_path, is_trainable=True)
+    else:
+        lora_config = LoraConfig(
+            r=args.lora_r,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=args.lora_dropout,
+            bias="none",
+            task_type="CAUSAL_LM",
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        )
+        model = get_peft_model(model, lora_config)
     model.print_trainable_parameters()
     return model, processor
 
@@ -131,22 +154,20 @@ def ensure_rgb(path: str) -> Image.Image:
         return image.convert("RGB")
 
 
-def count_prompt_tokens(processor: AutoProcessor, messages: list[dict[str, Any]]) -> int:
-    prompt_messages = messages[:-1]
-    prompt_text = processor.apply_chat_template(
-        prompt_messages,
-        tokenize=False,
-        add_generation_prompt=True,
-    )
-    prompt_image_inputs, prompt_video_inputs = process_vision_info(prompt_messages)
-    prompt_batch = processor(
-        text=[prompt_text],
-        images=prompt_image_inputs,
-        videos=prompt_video_inputs,
-        padding=False,
-        return_tensors="pt",
-    )
-    return int(prompt_batch["input_ids"].shape[1])
+def extract_images_from_messages(messages: list[dict[str, Any]]) -> list[Image.Image]:
+    images: list[Image.Image] = []
+    for message in messages:
+        for item in message.get("content", []):
+            if item.get("type") != "image":
+                continue
+            image_value = item.get("image")
+            if isinstance(image_value, Image.Image):
+                images.append(image_value.convert("RGB"))
+            elif isinstance(image_value, str):
+                images.append(ensure_rgb(image_value))
+            else:
+                raise TypeError(f"Unsupported image type: {type(image_value)}")
+    return images
 
 
 @dataclass
@@ -169,19 +190,13 @@ class Qwen3VLCollator:
             messages_batch.append(messages)
 
         image_inputs: list[Any] = []
-        video_inputs: list[Any] = []
-        prompt_lengths: list[int] = []
-
         for messages in messages_batch:
-            imgs, vids = process_vision_info(messages)
-            image_inputs.append(imgs)
-            video_inputs.append(vids)
-            prompt_lengths.append(count_prompt_tokens(self.processor, messages))
+            imgs = extract_images_from_messages(messages)
+            image_inputs.append(imgs[0] if len(imgs) == 1 else imgs)
 
         batch = self.processor(
             text=texts,
             images=image_inputs,
-            videos=video_inputs,
             padding=True,
             truncation=True,
             max_length=self.max_length,
@@ -191,18 +206,25 @@ class Qwen3VLCollator:
         labels = batch["input_ids"].clone()
         labels[labels == self.processor.tokenizer.pad_token_id] = -100
 
-        for row_index, prompt_length in enumerate(prompt_lengths):
-            clamped = min(prompt_length, labels.shape[1])
-            labels[row_index, :clamped] = -100
-
         batch["labels"] = labels
         return batch
+
+
+class JsonlListDataset(Dataset):
+    def __init__(self, records: list[dict[str, Any]]) -> None:
+        self.records = records
+
+    def __len__(self) -> int:
+        return len(self.records)
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        return self.records[index]
 
 
 def main(args: argparse.Namespace) -> None:
     torch.manual_seed(args.seed)
     records = read_jsonl(args.train_file)
-    dataset = Dataset.from_list(records)
+    dataset = JsonlListDataset(records)
 
     model, processor = build_model_and_processor(args)
     collator = Qwen3VLCollator(processor=processor, max_length=args.max_length)
@@ -236,7 +258,7 @@ def main(args: argparse.Namespace) -> None:
         data_collator=collator,
     )
 
-    trainer.train()
+    trainer.train(resume_from_checkpoint=args.resume_from_checkpoint)
     trainer.save_model(args.output_dir)
     processor.save_pretrained(args.output_dir)
 
